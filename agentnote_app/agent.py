@@ -1,5 +1,6 @@
 import json  # turns python data into text and back
 import urllib.request  # python's built-in way to call a web address
+import os # lets python make folders and files
 
 # where LM Studio is listening, and which model to use (Note- LM studio model name doesnt have to be mentioned as it picks up from whatevers running)
 URL = "http://localhost:1234/v1/chat/completions"
