@@ -20,7 +20,13 @@ def ask_model(messages):
 
 # only runs when you start this file directly
 if __name__ == "__main__":
-    # a one-message chat from you
-    chat = [{"role": "user", "content": "Say Hi!"}]
-    # ask the model and show what it said
-    print(ask_model(chat))
+   chat = []  # An empty list that holds the whole conversation, this is the agent's memory. 
+   while True:
+       user_text = input("You: ")
+       if user_text == "quit":
+           break
+       chat.append({"role": "user", "content": user_text}) # Add the user's message to the chat history
+       reply = ask_model(chat) # Sends the whole chat back to the model, so it can remember what was said before
+       chat.append({"role": "assistant", "content": reply}) # Add the model's reply to the chat history
+       print("bot", reply) # Show the model's reply to the user
+       
