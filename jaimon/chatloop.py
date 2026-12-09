@@ -19,6 +19,7 @@ import os
 
 import requests
 
+
 BACKEND = os.getenv("BACKEND", "ollama")  # "ollama" or "lmstudio"
 
 
@@ -29,7 +30,7 @@ def ask_ollama(messages):
         json={"model": "gemma4:e2b", "messages": messages, "stream": False},
         timeout=300,
     )
-    # response.raise_for_status()
+    response.raise_for_status()
     return response.json()["message"]["content"]
 
 

@@ -1,0 +1,333 @@
+"""
+Animation: how memory_agent.py remembers things.
+
+Left:  the `messages` list (short-term memory, lives in RAM).
+Right: memory.json (long-term memory, on disk) and the model.
+
+Run:  pip install matplotlib   (and have ffmpeg installed)
+      python animate_memory.py            -> agent_memory.mp4
+"""
+from pathlib import Path
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from matplotlib.animation import FFMpegWriter
+from matplotlib.patches import FancyBboxPatch, FancyArrowPatch
+
+OUT = Path(__file__).with_name("agent_memory.mp4")
+W, H, FPS = 1920, 1080, 30
+UI = "Inter"
+MONO = "DejaVu Sans Mono"
+
+BG = "#f7f7f5"
+INK = "#1f2328"
+MUTED = "#6b7280"
+ROLE = {  # role -> (accent, card fill)
+    "system": ("#6d5acd", "#efecfb"),
+    "user": ("#2f6fdb", "#e8f0fd"),
+    "assistant": ("#1f9d63", "#e6f6ee"),
+    "tool": ("#d9822b", "#fdf1e4"),
+}
+
+# ---------------------------------------------------------------------------
+# Script of what happens (times in seconds)
+# ---------------------------------------------------------------------------
+SYS_TEXT = ["You are a friendly assistant. When the user tells you",
+            "something worth remembering, call the remember tool."]
+FACTS = ["User's name is Sam", "User loves Python"]
+SYS_TEXT_2 = SYS_TEXT + ["Things you remember about the user:",
+                         f"- {FACTS[0]}", f"- {FACTS[1]}"]
+
+RUN1 = [  # (time, role, lines, fact_saved)
+    (1.5, "system", SYS_TEXT, None),
+    (4.5, "user", ["My name is Sam."], None),
+    (7.5, "assistant", ['remember(fact="User\'s name is Sam")'], None),
+    (9.5, "tool", ["Saved: User's name is Sam"], 0),
+    (13.0, "assistant", ["Nice to meet you, Sam!"], None),
+    (15.5, "user", ["I love Python."], None),
+    (18.5, "assistant", ['remember(fact="User loves Python")'], None),
+    (20.5, "tool", ["Saved: User loves Python"], 1),
+    (24.0, "assistant", ["Python is a great first language!"], None),
+]
+QUIT_T = 27.0          # user types quit, the list is wiped
+RUN2_T = 31.5          # program starts again
+LOAD_T = 33.5          # facts flow from memory.json into the system prompt
+RUN2 = [
+    (RUN2_T + 0.8, "system", SYS_TEXT, None),
+    (40.0, "user", ["What's my name?"], None),
+    (43.0, "assistant", ["Your name is Sam! You love Python."], None),
+]
+END_T = 52.0
+FLY = 1.3  # seconds a fact chip takes to fly
+
+CAPTIONS = [
+    (0.0, "Run 1:  python memory_agent.py   (model: gemma4:e2b on Ollama)"),
+    (1.5, "The messages list starts with the system prompt."),
+    (4.5, "You type a message. It is appended to the list."),
+    (6.3, "The WHOLE list is sent to the model on every turn."),
+    (7.5, "The model decides to call the remember tool..."),
+    (9.5, "...which writes the fact to memory.json on disk."),
+    (13.0, "The reply is appended too. The list keeps growing."),
+    (15.5, "Every turn adds more messages: this is short-term memory."),
+    (20.5, "A second fact is saved to long-term memory."),
+    (QUIT_T, "You type quit. The program ends and RAM is cleared..."),
+    (QUIT_T + 2.0, "...the messages list is gone, but memory.json is still on disk."),
+    (RUN2_T, "Run 2:  python memory_agent.py   (a brand new process)"),
+    (LOAD_T, "load_memories() reads memory.json into the system prompt."),
+    (40.0, "You ask something from the last conversation."),
+    (43.0, "The model knows the answer, because the facts were in its prompt."),
+    (46.5, "Short-term = messages list (trimmed to the last 20).  Long-term = memory.json."),
+]
+
+# ---------------------------------------------------------------------------
+# Layout (pixels, y grows downward)
+# ---------------------------------------------------------------------------
+LX0, LX1 = 60, 1100            # left panel
+LY0, LY1 = 150, 975
+RX0, RX1 = 1220, 1860          # right column
+FY0, FY1 = 150, 560            # memory.json box
+MY0, MY1 = 680, 860            # model box
+CARD_X0, CARD_X1 = LX0 + 30, LX1 - 30
+LINE_H, PAD, GAP = 30, 16, 12
+
+
+def ease(x):
+    x = min(max(x, 0.0), 1.0)
+    return x * x * (3 - 2 * x)
+
+
+def ramp(t, start, dur=0.5):
+    return ease((t - start) / dur)
+
+
+def card_height(n_lines):
+    return 2 * PAD + n_lines * LINE_H
+
+
+def system_lines(t):
+    """Run 2's system prompt grows once the facts land."""
+    if t < LOAD_T:
+        return SYS_TEXT
+    return SYS_TEXT_2
+
+
+def visible_messages(t):
+    """Messages in the list at time t, with their appear time."""
+    if t < QUIT_T + 0.8:
+        return [(st, role, lines, fact, "run1") for st, role, lines, fact in RUN1 if t >= st]
+    if t < RUN2_T + 0.8:
+        return [(st, role, lines, fact, "run1") for st, role, lines, fact in RUN1]  # fading out
+    out = []
+    for st, role, lines, fact in RUN2:
+        if t >= st:
+            if role == "system":
+                lines = system_lines(t)
+            out.append((st, role, lines, fact, "run2"))
+    return out
+
+
+def layout_cards(msgs):
+    y = LY0 + 112
+    boxes = []
+    for msg in msgs:
+        h = card_height(len(msg[2]))
+        boxes.append((y, h))
+        y += h + GAP
+    return boxes
+
+
+def facts_in_file(t):
+    n = 0
+    for st, role, lines, fact, *_ in [(*m, None) for m in RUN1]:
+        if fact is not None and t >= st + FLY:
+            n = max(n, fact + 1)
+    return n
+
+
+def file_line_y(i):
+    return FY0 + 150 + i * 46
+
+
+def text(ax, x, y, s, size=20, color=INK, font=UI, weight="normal", alpha=1.0, ha="left", va="center"):
+    ax.text(x, y, s, fontsize=size, color=color, family=font, weight=weight,
+            alpha=alpha, ha=ha, va=va)
+
+
+def rounded(ax, x0, y0, x1, y1, fc, ec, lw=2, alpha=1.0, r=14, ls="-"):
+    ax.add_patch(FancyBboxPatch((x0, y0), x1 - x0, y1 - y0,
+                                boxstyle=f"round,pad=0,rounding_size={r}",
+                                fc=fc, ec=ec, lw=lw, alpha=alpha, ls=ls))
+
+
+def sending_glow(t):
+    """Glow while the list is being sent to the model (just before each assistant reply)."""
+    for st, role, *_ in RUN1 + RUN2:
+        if role == "assistant" and st - 1.4 <= t < st:
+            return ease((t - (st - 1.4)) / 0.4) * (1 - ease((t - (st - 0.3)) / 0.3)), st
+    return 0.0, None
+
+
+def draw(ax, t):
+    ax.clear()
+    ax.set_xlim(0, W)
+    ax.set_ylim(H, 0)
+    ax.axis("off")
+    ax.add_patch(plt.Rectangle((0, 0), W, H, color=BG))
+
+    # Title
+    text(ax, 60, 70, "How an AI agent remembers", size=40, weight="bold")
+    run_label = "Run 1" if t < RUN2_T else "Run 2"
+    text(ax, 1860, 72, run_label, size=30, weight="bold",
+         color=ROLE["system"][0], ha="right")
+
+    glow, glow_t = sending_glow(t)
+
+    # ---------------- Left panel: messages list ----------------
+    rounded(ax, LX0, LY0, LX1, LY1, "white", "#d0d4da", lw=2)
+    if glow > 0:
+        rounded(ax, LX0, LY0, LX1, LY1, "none", ROLE["assistant"][0], lw=5, alpha=glow)
+    text(ax, LX0 + 30, LY0 + 42, "messages = [ ... ]", size=26, font=MONO, weight="bold")
+    text(ax, LX0 + 30, LY0 + 80, "short-term memory  ·  lives in RAM", size=18, color=MUTED)
+
+    msgs = visible_messages(t)
+    boxes = layout_cards(msgs)
+    wipe = ramp(t, QUIT_T + 0.8, 1.2) if QUIT_T <= t < RUN2_T + 0.8 else 0.0
+    for (st, role, lines, fact, run), (y, h) in zip(msgs, boxes):
+        a = ramp(t, st, 0.45) * (1 - wipe)
+        if a <= 0.01:
+            continue
+        dx = (1 - ramp(t, st, 0.45)) * 60
+        dy = wipe * 60
+        accent, fill = ROLE[role]
+        x0, x1 = CARD_X0 + dx, CARD_X1 + dx
+        rounded(ax, x0, y + dy, x1, y + h + dy, fill, accent, lw=2, alpha=a, r=10)
+        # role badge
+        rounded(ax, x0 + 14, y + dy + h / 2 - 17, x0 + 164, y + dy + h / 2 + 17,
+                accent, accent, lw=0, alpha=a, r=8)
+        text(ax, x0 + 89, y + dy + h / 2, role, size=17, color="white", weight="bold",
+             alpha=a, ha="center")
+        for i, line in enumerate(lines):
+            ly = y + dy + PAD + LINE_H * (i + 0.5)
+            is_new = run == "run2" and role == "system" and i >= len(SYS_TEXT)
+            col = ROLE["tool"][0] if is_new else INK
+            la = a
+            if is_new and i >= len(SYS_TEXT) + 1:  # fact lines appear when the chip lands
+                la = a * ramp(t, LOAD_T + FLY - 0.1, 0.25)
+            elif is_new:
+                la = a * ramp(t, LOAD_T, 0.4)
+            text(ax, x0 + 186, ly, line, size=17, font=MONO, color=col,
+                 weight="bold" if is_new else "normal", alpha=la)
+
+    # counter
+    n = len(msgs) if wipe < 0.5 else 0
+    if QUIT_T + 1.4 <= t < RUN2_T + 0.8:
+        n = 0
+    text(ax, LX1 - 30, LY0 + 43, f"len(messages) = {n}", size=21, font=MONO,
+         color=ROLE["assistant"][0], weight="bold", ha="right")
+    if QUIT_T + 1.6 <= t < RUN2_T + 0.6:
+        a = ramp(t, QUIT_T + 1.6, 0.5) * (1 - ramp(t, RUN2_T, 0.6))
+        text(ax, (LX0 + LX1) / 2, (LY0 + LY1) / 2, "(empty: the program has exited)",
+             size=26, color=MUTED, alpha=a, ha="center")
+
+    # ---------------- Right: memory.json ----------------
+    rounded(ax, RX0, FY0, RX1, FY1, "#fffdf8", "#d0d4da", lw=2)
+    # file icon
+    ax.add_patch(plt.Polygon([(RX0 + 30, FY0 + 22), (RX0 + 56, FY0 + 22), (RX0 + 68, FY0 + 34),
+                              (RX0 + 68, FY0 + 64), (RX0 + 30, FY0 + 64)],
+                             fc="white", ec=INK, lw=2))
+    text(ax, RX0 + 86, FY0 + 43, "memory.json", size=26, font=MONO, weight="bold")
+    text(ax, RX0 + 86, FY0 + 80, "long-term memory  ·  saved on disk", size=18, color=MUTED)
+
+    nf = facts_in_file(t)
+    text(ax, RX0 + 40, FY0 + 120, "[" if nf else "[]", size=22, font=MONO)
+    for i in range(nf):
+        land = [st for st, r, l, f in RUN1 if f == i][0] + FLY
+        a = ramp(t, land, 0.3)
+        comma = "," if i < nf - 1 else ""
+        text(ax, RX0 + 70, file_line_y(i), f'"{FACTS[i]}"{comma}', size=20, font=MONO,
+             color=ROLE["tool"][0], weight="bold", alpha=a)
+    if nf:
+        text(ax, RX0 + 40, file_line_y(nf), "]", size=22, font=MONO)
+    # "on disk" pulse when file is read in run 2
+    if LOAD_T - 0.3 <= t < LOAD_T + FLY + 0.5:
+        a = ramp(t, LOAD_T - 0.3, 0.3) * (1 - ramp(t, LOAD_T + FLY, 0.5))
+        rounded(ax, RX0, FY0, RX1, FY1, "none", ROLE["system"][0], lw=5, alpha=a)
+        text(ax, RX1 - 24, FY1 - 30, "load_memories()", size=19, font=MONO,
+             color=ROLE["system"][0], weight="bold", alpha=a, ha="right")
+
+    # ---------------- Right: the model ----------------
+    rounded(ax, RX0, MY0, RX1, MY1, "white", "#d0d4da", lw=2)
+    if glow > 0:
+        rounded(ax, RX0, MY0, RX1, MY1, "none", ROLE["assistant"][0], lw=5, alpha=glow)
+    text(ax, (RX0 + RX1) / 2, MY0 + 60, "gemma4:e2b", size=30, font=MONO, weight="bold", ha="center")
+    text(ax, (RX0 + RX1) / 2, MY0 + 112, "Ollama  ·  POST /api/chat", size=19, color=MUTED, ha="center")
+    if glow > 0:
+        n_sent = len([m for m in msgs if m[0] < glow_t])
+        ax.add_patch(FancyArrowPatch((LX1 + 6, (MY0 + MY1) / 2), (RX0 - 6, (MY0 + MY1) / 2),
+                                     arrowstyle="-|>,head_length=14,head_width=8", lw=4,
+                                     color=ROLE["assistant"][0], alpha=glow))
+        text(ax, (LX1 + RX0) / 2, (MY0 + MY1) / 2 - 34, f"all {n_sent}", size=18,
+             color=ROLE["assistant"][0], weight="bold", alpha=glow, ha="center")
+        text(ax, (LX1 + RX0) / 2, (MY0 + MY1) / 2 + 34, "sent", size=18,
+             color=ROLE["assistant"][0], weight="bold", alpha=glow, ha="center")
+
+    # ---------------- Flying fact chips ----------------
+    def chip(x, y, s, a=1.0):
+        w = 13 * len(s) + 30
+        rounded(ax, x - w / 2, y - 20, x + w / 2, y + 20, ROLE["tool"][1], ROLE["tool"][0],
+                lw=2, alpha=a, r=10)
+        text(ax, x, y, s, size=16, font=MONO, color=ROLE["tool"][0], weight="bold",
+             alpha=a, ha="center")
+
+    if t < QUIT_T:  # run 1: tool card -> memory.json
+        run1_boxes = layout_cards([(*m, "run1") for m in RUN1])
+        for (st, role, lines, fact), (y, h) in zip(RUN1, run1_boxes):
+            if fact is not None and st + 0.3 <= t < st + FLY:
+                p = ease((t - st - 0.3) / (FLY - 0.3))
+                x = (CARD_X1 - 200) + p * ((RX0 + 230) - (CARD_X1 - 200))
+                yy = (y + h / 2) + p * (file_line_y(fact) - (y + h / 2)) - 90 * (4 * p * (1 - p))
+                chip(x, yy, FACTS[fact])
+    if LOAD_T <= t < LOAD_T + FLY + 0.2:  # run 2: memory.json -> system prompt
+        p = ease((t - LOAD_T) / FLY)
+        for i, f in enumerate(FACTS):
+            y_sys = LY0 + 112 + PAD + LINE_H * (len(SYS_TEXT) + 1 + i + 0.5)
+            x_to = CARD_X0 + 186 + 10.2 * (len(f) + 2) / 2 + 10
+            x = (RX0 + 230) + p * (x_to - (RX0 + 230))
+            yy = file_line_y(i) + p * (y_sys - file_line_y(i)) - 80 * (4 * p * (1 - p))
+            chip(x, yy, f)
+
+    # ---------------- Caption ----------------
+    cap = [c for c in CAPTIONS if t >= c[0]]
+    if cap:
+        start, s = cap[-1]
+        a = ramp(t, start, 0.35)
+        rounded(ax, 60, 995, 1860, 1055, INK, INK, lw=0, r=12)
+        text(ax, W / 2, 1025, s, size=24, color="white", alpha=a, ha="center")
+
+
+def main():
+    fig = plt.figure(figsize=(W / 100, H / 100), dpi=100)
+    ax = fig.add_axes([0, 0, 1, 1])
+    writer = FFMpegWriter(fps=FPS, codec="libx264", bitrate=6000,
+                          extra_args=["-pix_fmt", "yuv420p", "-preset", "medium"])
+    frames = int(END_T * FPS)
+    with writer.saving(fig, str(OUT), dpi=100):
+        for f in range(frames):
+            draw(ax, f / FPS)
+            writer.grab_frame()
+            if f % 150 == 0:
+                print(f"frame {f}/{frames}")
+    print(f"Saved {OUT}")
+
+
+if __name__ == "__main__":
+    import sys
+    if len(sys.argv) > 2 and sys.argv[1] == "--still":  # python animate_memory.py --still 12.5
+        fig = plt.figure(figsize=(W / 100, H / 100), dpi=100)
+        ax = fig.add_axes([0, 0, 1, 1])
+        for s in sys.argv[2:]:
+            draw(ax, float(s))
+            fig.savefig(f"/tmp/still_{s}.png", dpi=100)
+    else:
+        main()
