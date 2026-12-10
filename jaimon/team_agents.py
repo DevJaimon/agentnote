@@ -57,7 +57,7 @@ def reviewer(facts, draft):
 # ---------------------------------------------------------------------------
 # The workflow: plain Python
 # ---------------------------------------------------------------------------
-topic = " ".join(sys.argv[1:]) or "How do rainbows form?"
+topic = " ".join(sys.argv[1:]) or "How do cats run?"
 
 print("🔎 Researcher is gathering facts...")
 facts = researcher(topic)
